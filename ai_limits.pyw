@@ -1084,6 +1084,9 @@ class App:
         self.backoff = {}
         self.collapsed = set(self.state.get("collapsed", []))
         self.busy = False
+        self.inflight = set()           # services being asked right now
+        self.repeat = set()             # ...and to ask once more when they finish
+        self.cache_lock = threading.Lock()
         self.loaded = False
         self.idx = 0
         self.items = []
@@ -1125,9 +1128,6 @@ class App:
         HIDDEN_ACCOUNTS.clear()
         HIDDEN_ACCOUNTS.update(st["hidden_accounts"])
         self.accounts = []
-        for k in SERVICE_NAMES:                     # drop old data of switched-off ones
-            if not st["services"][k]:
-                self.cache.pop(k, None)
         R.set_family(st["font"])
         self.hover_bg = "#ffffff" if self.sys_light else "#2e2e2e"
 
@@ -1187,10 +1187,14 @@ class App:
     def px(self, v):
         return int(round(v * self.S))
 
+    def _shown(self, key):
+        """Cached data of a service, if its subscription is switched on."""
+        return self.cache.get(key) if self.state["services"].get(key) else None
+
     def _mood(self):
         worst = 0
         for key, _ in SERVICES:
-            e = self.cache.get(key)
+            e = self._shown(key)
             if e:
                 for b in e["data"]["bars"]:
                     # Argon-style always-full side pools shouldn't make her sad
@@ -1242,7 +1246,7 @@ class App:
     def rebuild_items(self):
         items, rings = [], []
         for key, _ in SERVICES:
-            entry = self.cache.get(key)
+            entry = self._shown(key)
             if not entry:
                 continue
             data = entry["data"]
@@ -1474,6 +1478,8 @@ class App:
     def _sections(self):
         out = []
         for key, _ in SERVICES:
+            if not self.state["services"].get(key):
+                continue
             entry = self.cache.get(key)
             err = self.errors.get(key)
             if not entry and not err:
@@ -1508,7 +1514,7 @@ class App:
             return (0.0, 0.0)
 
     def _subtitle(self):
-        n = len([1 for k, _ in SERVICES if self.cache.get(k)])
+        n = len([1 for k, _ in SERVICES if self._shown(k)])
         last = self.state.get("last_refresh")
         if self.busy and not last:
             return "Refreshing…"
@@ -2100,11 +2106,9 @@ class App:
         st = self.state
         st["services"][key] = bool(on)
         self.sub_vars[key].set(bool(on))
-        if not on:
-            self.cache.pop(key, None)
-            self.errors.pop(key, None)
-            self.backoff.pop(key, None)
-            save_json(CACHE_FILE, self.cache)
+        # the last numbers are kept (only hidden while off): the usage APIs refuse
+        # eager callers, so asking again right after switching back on would leave
+        # the strip empty
         self._save_state()
         self.rebuild_items()
         self.draw_pill()
@@ -2112,7 +2116,7 @@ class App:
             self.render_panel()
             self.fly.geometry(self._panel_geometry())
         if on:
-            self.refresh(force=True)
+            self.refresh()          # only if the kept numbers are old enough
 
     def add_account(self, svc):
         if not self.state["services"].get(svc):
@@ -2221,55 +2225,58 @@ class App:
         return not e or now - e.get("at", 0) >= SERVICE_EVERY.get(key, 60) - 1
 
     def refresh(self, force=False):
-        if self.busy:
-            if force:
-                self._pending_force = True      # run again once this pass is done
-            return
+        """Ask every due service, each in its own thread, so a slow one (Antigravity
+        starting its server, a timing-out API) never holds the others back."""
         due = [k for k, _ in SERVICES
-               if self.state["services"].get(k) and self._due(k, force)]
-        if not due and self.loaded:
+               if self.state["services"].get(k) and k not in self.inflight
+               and self._due(k, force)]
+        if force:                       # asked again while running: redo when done
+            self.repeat.update(k for k in self.inflight if self.state["services"].get(k))
+        if not due:
+            if not self.inflight:
+                self.loaded = True
             return
+        for key in due:
+            self.inflight.add(key)
+            fn = dict(SERVICES)[key]
+            threading.Thread(target=self._fetch_one, args=(key, fn), daemon=True).start()
         self.busy = True
-        threading.Thread(target=self._fetch_all, args=(due,), daemon=True).start()
 
-    def _fetch_all(self, due):
+    def _fetch_one(self, key, fn):
         import urllib.error
-        for key, fn in SERVICES:
-            if key not in due:
-                continue
-            try:
-                data = fn()
-                if not self.state["services"].get(key):    # switched off meanwhile
-                    continue
+        try:
+            data = fn()
+            if self.state["services"].get(key):     # not switched off meanwhile
                 self.cache[key] = {"data": data, "at": time.time()}
                 self.errors.pop(key, None)
-            except NotInstalled:            # not on this PC: don't show it
-                self.cache.pop(key, None)
-                self.errors.pop(key, None)
-            except urllib.error.HTTPError as e:
-                if e.code == 429:           # rate-limited: keep last data, back off
-                    self.backoff[key] = time.time() + BACKOFF_429
-                    if key not in self.cache:
-                        self.errors[key] = "Busy right now — retrying in a few minutes"
-                else:
-                    self.errors[key] = f"Couldn't connect (HTTP {e.code})"
-            except Exception as e:
-                self.errors[key] = str(e) if isinstance(e, RuntimeError) else \
-                    f"Couldn't connect ({type(e).__name__})"
-        save_json(CACHE_FILE, self.cache)
+        except NotInstalled:            # not on this PC: don't show it
+            self.cache.pop(key, None)
+            self.errors.pop(key, None)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:           # rate-limited: keep last data, back off
+                self.backoff[key] = time.time() + BACKOFF_429
+                if key not in self.cache:
+                    self.errors[key] = "Busy right now — retrying in a few minutes"
+            else:
+                self.errors[key] = f"Couldn't connect (HTTP {e.code})"
+        except Exception as e:
+            self.errors[key] = str(e) if isinstance(e, RuntimeError) else                 f"Couldn't connect ({type(e).__name__})"
+        with self.cache_lock:
+            save_json(CACHE_FILE, dict(self.cache))
         self.state["last_refresh"] = time.time()
-        self.root.after(0, self._done)
+        self.root.after(0, lambda: self._done(key))
 
-    def _done(self):
-        self.busy = False
+    def _done(self, key):
+        self.inflight.discard(key)
+        self.busy = bool(self.inflight)
         self.loaded = True
         self.rebuild_items()
         self.draw_pill()
         if self.flyout_open() and not self.fly_job and self.view == "main":
             self.render_panel()
             self.fly.geometry(self._panel_geometry())
-        if getattr(self, "_pending_force", False):
-            self._pending_force = False
+        if key in self.repeat:
+            self.repeat.discard(key)
             self.refresh(force=True)
 
     def run(self):
