@@ -23,7 +23,7 @@ no admin rights needed), or see all versions on the [Releases page](../../releas
 
 | Service | What you see | What it needs (once) |
 |---|---|---|
-| Claude | 5-hour session and weekly limits (Opus/Sonnet separately when they apply) | Signed in to Claude Code |
+| Claude | 5-hour session and weekly limits (Opus/Sonnet separately when they apply), for several accounts | Signed in to Claude Code |
 | ChatGPT / Codex | 5-hour and weekly Codex limits, for several accounts | Signed in with the Codex CLI |
 | Antigravity | Separate quotas for Gemini models, Claude & GPT models and Gemini Argon | Signed in to Antigravity |
 
@@ -43,7 +43,9 @@ Claude is checked every 3 minutes, ChatGPT every 90 seconds and Antigravity ever
 (every 5 minutes when Antigravity is closed). If a service says "too many requests",
 AI Limits keeps the last numbers and waits 10 minutes before asking again.
 
-Services you don't use are simply hidden.
+Services you don't use are simply hidden. You can also choose them yourself: **Settings →
+My subscriptions** turns each service on or off. A service that's off is never asked and
+never shown.
 
 ## Install
 
@@ -72,6 +74,10 @@ To update, double-click the new `AILimits.exe`. It closes the old version and re
 - **Click a gauge** at the top of the panel to jump to that service. **Click a card title**
   to collapse it.
 - **Settings (gear icon):**
+  - **My subscriptions:** switch Claude, ChatGPT / Codex and Antigravity on or off, to
+    match the plans you pay for.
+  - **Accounts:** every sign-in of the subscriptions that are on, with **+ Add … account**
+    and **Remove** buttons (see below).
   - **Style preset:** *Minimal* (monochrome, Geist Mono), *Modern* (dark dashboard, Geist),
     *Kawaii* (pink and pastel, Fredoka, a chibi mascot who blinks and gets flustered when a
     limit runs high), *Goofy* (loud cartoon colors, Chewy, a googly-eyed blob whose eyes follow
@@ -83,10 +89,18 @@ To update, double-click the new `AILimits.exe`. It closes the old version and re
   - **Liquid gauges**, **Mascot**, **Taskbar strip** style and **Switch every** 5/10/20/30 s.
   - **Start with Windows** and **Keep sign-ins fresh**.
   - **Reset to preset defaults.**
-- **Right-click** for refresh, ChatGPT accounts, start with Windows, the tour, quit and uninstall.
-- **Adding a second ChatGPT account:** right-click → *Add ChatGPT account…* → sign in with
-  that account in the browser. If the browser is already signed in to another account, use a
-  private window.
+- **Right-click** for refresh, *My subscriptions*, *Add account*, *Remove account*, start
+  with Windows, the tour, quit and uninstall.
+- **Adding another Claude or ChatGPT account:** Settings → Accounts → *+ Add … account* (or
+  right-click → *Add account*). A console window opens in a separate folder, so the account
+  you use every day isn't touched:
+  - *Claude:* Claude Code starts; sign in with the other account, then type `/exit`.
+  - *ChatGPT:* `codex login` opens the browser. If the browser is already signed in to
+    another account, use a private window.
+  Antigravity shows the account signed in to the Antigravity app.
+- **Removing an account:** *Remove* next to it. Accounts added in AI Limits are deleted from
+  its folder. Sign-ins that belong to Claude Code, the Codex CLI or Antigravity are only
+  hidden in AI Limits, so those apps stay signed in; *Bring back* shows them again.
 
 ## Uninstall
 

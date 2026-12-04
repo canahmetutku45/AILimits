@@ -928,7 +928,7 @@ def settings_header(W, k, t, ss=3):
 def settings_body(W, k, t, s, ss=3):
     """Settings page. s: preset, theme, font, motion, liquid, mascot, mode,
     interval, knob_anim. -> (image, hits, height)"""
-    c = Canvas2x(W, 1300, k, t["bg"], ss)
+    c = Canvas2x(W, 2400, k, t["bg"], ss)
     hits = []
     rs = t.get("rs", 1)
     y = 6
@@ -956,16 +956,85 @@ def settings_body(W, k, t, s, ss=3):
             hits.append(((sx, y, sx + sw, y + h), f"{prefix}:{val}"))
         y += h + 14
 
-    def toggle_row(title, desc, on, act):
+    def toggle_row(title, desc, on, act, logo=None):
         nonlocal y
         h = 50
         c.rrect(14, y, W - 14, y + h, 14 * rs, fill=t["card"], outline=t["border"],
                 width=t["bw"])
-        c.text(28, y + 19, title, 12.5, t["fg"], "semibold", anchor="lm")
-        c.text(28, y + 35, desc, 10.5, t["muted"], anchor="lm", maxw=W - 110)
+        tx = 28
+        if logo:
+            c.logo(logo, 38, y + h / 2, 10, t["fg"] if on else t["faint"], "fill")
+            tx = 58
+        c.text(tx, y + 19, title, 12.5, t["fg"], "semibold", anchor="lm")
+        c.text(tx, y + 35, desc, 10.5, t["muted"], anchor="lm", maxw=W - tx - 82)
         _switch(c, t, W - 28 - 34, y + h / 2, on, (s.get("knob_anim") or {}).get(act, 0))
         hits.append(((14, y, W - 14, y + h), act))
         y += h + 8
+
+    def chip_btn(x2, cy, txt, act, strong=False):
+        """Small pill button ending at x2; returns its left edge."""
+        wb = measure(11, k, txt, "semibold") + 22
+        x1 = x2 - wb
+        c.rrect(x1, cy - 13, x2, cy + 13, 13 * min(rs, 1),
+                fill=t["chip_on"] if strong else t["chip"],
+                outline=t["accent"] if strong else t["border"], width=t["bw"])
+        c.text((x1 + x2) / 2, cy, txt, 11, t["fg"], "semibold", anchor="mm")
+        hits.append(((x1, cy - 13, x2, cy + 13), act))
+        return x1
+
+    # subscriptions: which plans the user pays for
+    subs = s.get("services") or {}
+    if subs:
+        label("My subscriptions")
+        for key, name, desc_on in (
+                ("claude", "Claude", "Pro / Max plan limits"),
+                ("codex", "ChatGPT / Codex", "Plus / Pro plan limits"),
+                ("antigravity", "Antigravity", "Google AI plan limits")):
+            on = bool(subs.get(key))
+            toggle_row(name, desc_on if on else "Off — not checked, not shown", on,
+                       "svc:" + key, logo=key)
+        y += 6
+
+        # accounts of the subscriptions that are on
+        label("Accounts")
+        accts = s.get("accounts") or []
+        any_on = False
+        for key, name in (("claude", "Claude"), ("codex", "ChatGPT"),
+                          ("antigravity", "Antigravity")):
+            if not subs.get(key):
+                continue
+            any_on = True
+            mine = [a for a in accts if a["svc"] == key]
+            for a in mine:
+                h = 50
+                c.rrect(14, y, W - 14, y + h, 14 * rs, fill=t["card"], outline=t["border"],
+                        width=t["bw"])
+                c.logo(key, 38, y + h / 2, 9, t["faint"] if a["hidden"] else t["fg"], "fill")
+                if a["hidden"]:
+                    desc = "Removed — not shown"
+                    btn = ("Bring back", "acct:show:" + a["id"], True)
+                else:
+                    desc = "Added in AI Limits" if a["owned"] else {
+                        "claude": "Claude Code sign-in", "codex": "Codex CLI sign-in",
+                        "antigravity": "Antigravity app sign-in"}[key]
+                    btn = ("Remove", "acct:rm:" + a["id"], False)
+                bx = chip_btn(W - 26, y + h / 2, *btn)
+                c.text(58, y + 19, a["name"], 12, t["faint"] if a["hidden"] else t["fg"],
+                       "semibold", anchor="lm", maxw=bx - 66)
+                c.text(58, y + 35, desc, 10, t["muted"], anchor="lm", maxw=bx - 66)
+                y += h + 8
+            add_txt = ("+ Add " + name + " account") if key != "antigravity" else \
+                ("Antigravity account…" if mine else "+ Add Antigravity account")
+            c.rrect(14, y, W - 14, y + 34, 17 * min(rs, 1), fill=t["bg"],
+                    outline=t["border"], width=t["bw"])
+            c.text(W / 2, y + 17, add_txt, 11.5, t["muted"], "semibold", anchor="mm")
+            hits.append(((14, y, W - 14, y + 34), "acct:add:" + key))
+            y += 34 + 12
+        if not any_on:
+            c.text(W / 2, y + 8, "Turn on a subscription above to add its accounts.", 10.5,
+                   t["muted"], anchor="mm")
+            y += 28
+        y += 4
 
     # presets
     label("Style preset")
@@ -1038,7 +1107,7 @@ def settings_body(W, k, t, s, ss=3):
     c.text(W / 2, y + 19, "Reset to preset defaults", 12, t["fg"], "semibold", anchor="mm")
     hits.append(((14, y, W - 14, y + 38), "reset"))
     y += 38 + 16
-    for line in ("Claude, ChatGPT and Antigravity are refreshed in the background,",
+    for line in ("Your subscriptions are refreshed in the background,",
                  "so you never need to open them just to see your limits."):
         c.text(W / 2, y, line, 10, t["faint"], anchor="mm")
         y += 15

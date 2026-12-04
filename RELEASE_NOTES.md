@@ -1,5 +1,13 @@
 Your Claude, ChatGPT/Codex and Antigravity plan limits, live on the Windows taskbar.
 
+### New in 2.3
+- **My subscriptions:** choose which services you pay for in Settings (or right-click).
+  A service that's off is never checked and never shown.
+- **Accounts:** Settings lists every sign-in, with **+ Add account** and **Remove** buttons.
+- **Several Claude accounts:** add another Claude account just like a ChatGPT one.
+- **Removing is safe:** accounts added in AI Limits are deleted; sign-ins that belong to
+  Claude Code, the Codex CLI or Antigravity are only hidden, so those apps stay signed in.
+
 ### Install
 1. Download **AILimits.exe** below and double-click it.
 2. If Windows shows "Windows protected your PC", click **More info → Run anyway**. The app

@@ -31,6 +31,12 @@ FROZEN = getattr(sys, "frozen", False)
 # Renew expired Claude Code / Codex sign-ins and save them back. The user
 # chooses this in the installer and in Settings ("Keep sign-ins fresh").
 RENEW_SIGNINS = True
+# Sign-ins the user removed from AI Limits ("claude:main", "codex:2", ...). Sign-ins
+# that belong to another app (Claude Code, Codex CLI, Antigravity) are only hidden,
+# never deleted, so those apps keep working.
+HIDDEN_ACCOUNTS = set()
+
+SERVICE_NAMES = {"claude": "Claude", "codex": "ChatGPT / Codex", "antigravity": "Antigravity"}
 
 
 class NotInstalled(Exception):
@@ -153,14 +159,80 @@ def _refresh_claude(path):
     return oauth
 
 
+MAIN_CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+EXTRA_CLAUDE_DIR = os.path.join(APP_DIR, "claude")   # added accounts: <n>/.credentials.json
+
+
+def account_id(svc, home, owned):
+    return f"{svc}:{os.path.basename(home)}" if owned else f"{svc}:main"
+
+
+def _numbered_dirs(parent):
+    def num(p):
+        b = os.path.basename(p)
+        return (0, int(b)) if b.isdigit() else (1, b)
+    return sorted(glob.glob(os.path.join(parent, "*")), key=num)
+
+
+def claude_homes(include_hidden=False):
+    """(folder, added_by_ai_limits) list: the Claude Code sign-in + added accounts."""
+    homes = []
+    if os.path.exists(os.path.join(MAIN_CLAUDE_DIR, ".credentials.json")):
+        homes.append((MAIN_CLAUDE_DIR, False))
+    for d in _numbered_dirs(EXTRA_CLAUDE_DIR):
+        if os.path.exists(os.path.join(d, ".credentials.json")):
+            homes.append((d, True))
+    if not include_hidden:
+        homes = [(h, o) for h, o in homes if account_id("claude", h, o) not in HIDDEN_ACCOUNTS]
+    return homes
+
+
+def _claude_email(home, owned):
+    cands = [os.path.join(home, ".claude.json")]
+    if not owned:
+        cands.append(os.path.join(HOME, ".claude.json"))
+    for p in cands:
+        try:
+            acc = json.load(open(p, encoding="utf-8")).get("oauthAccount") or {}
+            if acc.get("emailAddress"):
+                return acc["emailAddress"]
+        except Exception:
+            pass
+    return "Claude account" if owned else "Claude Code sign-in"
+
+
 def fetch_claude():
-    path = os.path.join(HOME, ".claude", ".credentials.json")
-    if not os.path.exists(path):
+    homes = claude_homes()
+    if not homes:
         raise NotInstalled()
+    multi = len(homes) > 1
+    bars, plans, last_err = [], [], None
+    for home, owned in homes:
+        try:
+            acct_bars, plan = _claude_usage(os.path.join(home, ".credentials.json"), owned)
+        except Exception as e:
+            if not multi:
+                raise
+            last_err = e
+            name = _claude_email(home, owned)
+            bars.append(bar(name, 0, None, "couldn't connect — sign in again", name))
+            continue
+        plans.append(plan)
+        g = f"{_claude_email(home, owned)} · {plan}" if multi else ""
+        for b in acct_bars:
+            b["group"] = g
+        bars += acct_bars
+    if not plans and last_err:
+        raise last_err
+    plan = plans[0] if not multi and plans else f"{len(homes)} accounts"
+    return {"title": "Claude", "plan": plan, "bars": bars}
+
+
+def _claude_usage(path, owned=False):
     oauth = json.load(open(path, encoding="utf-8"))["claudeAiOauth"]
     exp = oauth.get("expiresAt")
-    if exp and exp / 1000 < time.time() + 300:
-        if not RENEW_SIGNINS:
+    if exp and exp / 1000 < time.time() + (3600 if owned else 300):
+        if not (RENEW_SIGNINS or owned):
             raise RuntimeError("Claude sign-in expired — open Claude Code once")
         oauth = _refresh_claude(path)       # no need to open Claude Code
     data = http_json(
@@ -186,7 +258,7 @@ def fetch_claude():
     if ex.get("is_enabled") and ex.get("utilization") is not None:
         bars.append(bar("Extra usage (monthly)", ex["utilization"]))
     plan = (oauth.get("subscriptionType") or "").capitalize()
-    return {"title": "Claude", "plan": plan, "bars": bars}
+    return bars, plan
 
 
 # --------------------------------------------------------------------- Codex
@@ -218,14 +290,16 @@ EXTRA_CODEX_DIR = os.path.join(APP_DIR, "chatgpt")   # eklenen hesaplar: <n>/aut
 OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"   # Codex CLI'nin OAuth istemcisi
 
 
-def codex_homes():
+def codex_homes(include_hidden=False):
     """(klasor, widget'a_ait_mi) listesi: ana ~/.codex + eklenen hesaplar."""
     homes = []
     if os.path.exists(os.path.join(MAIN_CODEX_HOME, "auth.json")):
         homes.append((MAIN_CODEX_HOME, False))
-    for d in sorted(glob.glob(os.path.join(EXTRA_CODEX_DIR, "*"))):
+    for d in _numbered_dirs(EXTRA_CODEX_DIR):
         if os.path.exists(os.path.join(d, "auth.json")):
             homes.append((d, True))
+    if not include_hidden:
+        homes = [(h, o) for h, o in homes if account_id("codex", h, o) not in HIDDEN_ACCOUNTS]
     return homes
 
 
@@ -327,7 +401,7 @@ def fetch_codex():
             b["group"] = g
         bars += acct_bars
     if not bars:
-        raise RuntimeError("No ChatGPT account — right-click › Add ChatGPT account")
+        raise RuntimeError("No ChatGPT account — Settings › Accounts › Add")
     plan = plans[0] if len(set(plans)) == 1 and not multi else f"{len(seen) or len(plans)} accounts"
     return {"title": "ChatGPT / Codex", "plan": plan, "bars": bars}
 
@@ -431,8 +505,12 @@ def _pid_alive(pid):
     return bool(ok) and code.value == 259            # STILL_ACTIVE
 
 
+def antigravity_installed():
+    return os.path.isdir(os.path.join(HOME, ".gemini", "antigravity"))
+
+
 def fetch_antigravity():
-    if not os.path.isdir(os.path.join(HOME, ".gemini", "antigravity")):
+    if not antigravity_installed() or "antigravity:main" in HIDDEN_ACCOUNTS:
         raise NotInstalled()
     ddir = os.path.join(HOME, ".gemini", "antigravity", "daemon")
     hubs = sorted(glob.glob(os.path.join(ddir, "hub_*.json")),
@@ -591,6 +669,33 @@ SERVICES = [("claude", fetch_claude), ("codex", fetch_codex),
 # how often each service is asked (seconds); usage APIs rate-limit eager callers
 SERVICE_EVERY = {"claude": 180, "codex": 90, "antigravity": 60}
 BACKOFF_429 = 600
+
+
+def detect_services():
+    """Which subscriptions have a sign-in on this PC (first run default)."""
+    found = {"claude": bool(claude_homes(True)), "codex": bool(codex_homes(True)),
+             "antigravity": antigravity_installed()}
+    if not any(found.values()):          # nothing yet: offer everything
+        found = dict.fromkeys(found, True)
+    return found
+
+
+def list_accounts():
+    """Every sign-in AI Limits knows about, hidden ones included."""
+    out = []
+    for h, owned in claude_homes(True):
+        out.append(dict(id=account_id("claude", h, owned), svc="claude", home=h,
+                        owned=owned, name=_claude_email(h, owned)))
+    for h, owned in codex_homes(True):
+        name = _account_name(h)
+        out.append(dict(id=account_id("codex", h, owned), svc="codex", home=h, owned=owned,
+                        name="Codex CLI sign-in" if name == "account" and not owned else name))
+    if antigravity_installed():
+        out.append(dict(id="antigravity:main", svc="antigravity", home=None, owned=False,
+                        name="Antigravity app sign-in"))
+    for a in out:
+        a["hidden"] = a["id"] in HIDDEN_ACCOUNTS
+    return out
 
 
 # ----------------------------------------------------------------- kalicilik
@@ -961,12 +1066,12 @@ TOUR_STEPS = [
     dict(art="accounts", title="No apps need to be open",
          body=["AI Limits refreshes everything in the background using the sign-ins "
                "already on this PC.",
-               "Claude — signed in to Claude Code once. ChatGPT — signed in with the Codex "
-               "CLI (add more via right-click). Antigravity — signed in once."]),
+               "Pick the plans you pay for in Settings › My subscriptions, then add or "
+               "remove accounts under Accounts (Claude and ChatGPT can have several)."]),
     dict(art="done", title="You're all set",
          body=["AI Limits starts with Windows, so it's always there.",
-               "Right-click the strip any time to refresh, manage accounts, replay this "
-               "tour or uninstall."]),
+               "Right-click the strip any time to refresh, pick subscriptions, add or "
+               "remove accounts, replay this tour or uninstall."]),
 ]
 
 
@@ -1011,8 +1116,18 @@ class App:
         st.setdefault("mode", "cycle")
         st.setdefault("interval", 10)
         st.setdefault("renew", True)
+        st.setdefault("services", detect_services())
+        for k in SERVICE_NAMES:
+            st["services"].setdefault(k, False)
+        st.setdefault("hidden_accounts", [])
         global RENEW_SIGNINS
         RENEW_SIGNINS = bool(st["renew"])
+        HIDDEN_ACCOUNTS.clear()
+        HIDDEN_ACCOUNTS.update(st["hidden_accounts"])
+        self.accounts = []
+        for k in SERVICE_NAMES:                     # drop old data of switched-off ones
+            if not st["services"][k]:
+                self.cache.pop(k, None)
         R.set_family(st["font"])
         self.hover_bg = "#ffffff" if self.sys_light else "#2e2e2e"
 
@@ -1155,7 +1270,7 @@ class App:
         for b in bars:
             groups.setdefault(b.get("group", ""), []).append(b["pct"])
         per_group = [max(v) for v in groups.values()]
-        if key == "codex":
+        if key in ("codex", "claude"):
             return min(per_group)
         return per_group[0]
 
@@ -1434,7 +1549,8 @@ class App:
         return dict(preset=st["preset"], theme=st["theme"], font=st["font"],
                     motion=st["motion"], liquid=st["liquid"], mascot=st["mascot"],
                     mode=st["mode"], interval=int(st["interval"]), knob_anim=self.knob_anim,
-                    autostart=autostart_enabled(), renew=st["renew"])
+                    autostart=autostart_enabled(), renew=st["renew"],
+                    services=dict(st["services"]), accounts=self.accounts)
 
     def _render_body(self, ss=3):
         from PIL import ImageTk
@@ -1555,6 +1671,8 @@ class App:
             return
         direction = 1 if view == "settings" else -1
         self.view = view
+        if view == "settings":
+            self.accounts = list_accounts()
         self.scroll = 0
         self.render_panel(keep_scroll=False)
         self.fly.geometry(self._panel_geometry())
@@ -1657,6 +1775,18 @@ class App:
             global RENEW_SIGNINS
             st["renew"] = RENEW_SIGNINS = not st["renew"]
             self._knob(act, st["renew"])
+        elif act.startswith("svc:"):
+            key = act.split(":", 1)[1]
+            self.set_service(key, not st["services"].get(key))
+            self._knob(act, st["services"][key])
+        elif act.startswith("acct:"):
+            _, op, rest = act.split(":", 2)
+            if op == "add":
+                self.add_account(rest)
+            elif op == "rm":
+                self.remove_account(rest)
+            elif op == "show":
+                self.show_account(rest)
         elif act == "autostart":
             on = not autostart_enabled()
             set_autostart(on)
@@ -1875,9 +2005,18 @@ class App:
         m.add_command(label="Refresh now", command=lambda: self.refresh(force=True))
         m.add_command(label="Settings…", command=self._open_settings)
         m.add_separator()
-        m.add_command(label="Add ChatGPT account…", command=self._add_chatgpt)
+        self.sub_vars = {k: tk.BooleanVar(value=self.state["services"][k])
+                         for k in SERVICE_NAMES}
+        self.subs_menu = tk.Menu(m, tearoff=0)
+        for k, name in SERVICE_NAMES.items():
+            self.subs_menu.add_checkbutton(
+                label=name, variable=self.sub_vars[k],
+                command=lambda k=k: self.set_service(k, self.sub_vars[k].get()))
+        m.add_cascade(label="My subscriptions", menu=self.subs_menu)
+        self.add_menu = tk.Menu(m, tearoff=0)
+        m.add_cascade(label="Add account", menu=self.add_menu)
         self.remove_menu = tk.Menu(m, tearoff=0)
-        m.add_cascade(label="Remove ChatGPT account", menu=self.remove_menu)
+        m.add_cascade(label="Remove account", menu=self.remove_menu)
         m.add_separator()
         m.add_checkbutton(label="Start with Windows", variable=self.auto_var,
                           command=lambda: set_autostart(self.auto_var.get()))
@@ -1904,13 +2043,28 @@ class App:
             self.root.destroy()
 
     def _popup(self, e):
+        st = self.state
+        for k, v in self.sub_vars.items():
+            v.set(bool(st["services"][k]))
+        self.add_menu.delete(0, "end")
+        on = [k for k in SERVICE_NAMES if st["services"][k]]
+        for k in on:
+            self.add_menu.add_command(label=SERVICE_NAMES[k].split(" /")[0] + " account…",
+                                      command=lambda k=k: self.add_account(k))
+        if not on:
+            self.add_menu.add_command(label="(turn on a subscription first)", state="disabled")
         self.remove_menu.delete(0, "end")
-        extras = [h for h, owned in codex_homes() if owned]
-        for h in extras:
-            self.remove_menu.add_command(label=_account_name(h),
-                                         command=lambda h=h: self._remove_chatgpt(h))
-        if not extras:
-            self.remove_menu.add_command(label="(no added accounts)", state="disabled")
+        accts = [a for a in list_accounts() if st["services"][a["svc"]]]
+        for a in accts:
+            svc = SERVICE_NAMES[a["svc"]].split(" /")[0]
+            if a["hidden"]:
+                self.remove_menu.add_command(label=f"Bring back: {svc} · {a['name']}",
+                                             command=lambda a=a: self.show_account(a["id"]))
+            else:
+                self.remove_menu.add_command(label=f"{svc} · {a['name']}",
+                                             command=lambda a=a: self.remove_account(a["id"]))
+        if not accts:
+            self.remove_menu.add_command(label="(no accounts)", state="disabled")
         self.menu_open = True
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
@@ -1918,42 +2072,128 @@ class App:
             self.menu.grab_release()
             self.menu_open = False
 
-    def _add_chatgpt(self):
-        """Run `codex login` in a fresh CODEX_HOME folder for an extra account."""
+    # --------------------------------------------------- subscriptions / accounts
+    def _dialog(self, kind, msg):
+        """Message box that doesn't close the panel behind it."""
+        from tkinter import messagebox
+        self.menu_open = True
+        try:
+            parent = self.fly if self.fly_open else self.root
+            if kind == "ask":
+                return messagebox.askyesno(APP_NAME, msg, parent=parent)
+            messagebox.showinfo(APP_NAME, msg, parent=parent)
+        finally:
+            self.menu_open = False
+            self.fly_had_focus = False
+
+    def _after_account_change(self):
+        self.state["hidden_accounts"] = sorted(HIDDEN_ACCOUNTS)
+        self._save_state()
+        self.accounts = list_accounts()
+        if self.fly_open and self.view == "settings":
+            self.render_panel()
+            self.fly.geometry(self._panel_geometry())
+        self.refresh(force=True)
+
+    def set_service(self, key, on):
+        """Turn a subscription on or off. Off = not asked, not shown."""
+        st = self.state
+        st["services"][key] = bool(on)
+        self.sub_vars[key].set(bool(on))
+        if not on:
+            self.cache.pop(key, None)
+            self.errors.pop(key, None)
+            self.backoff.pop(key, None)
+            save_json(CACHE_FILE, self.cache)
+        self._save_state()
+        self.rebuild_items()
+        self.draw_pill()
+        if self.fly_open:
+            self.render_panel()
+            self.fly.geometry(self._panel_geometry())
+        if on:
+            self.refresh(force=True)
+
+    def add_account(self, svc):
+        if not self.state["services"].get(svc):
+            self.set_service(svc, True)
+        if svc == "claude":
+            self._add_login("claude", EXTRA_CLAUDE_DIR, ".credentials.json")
+        elif svc == "codex":
+            self._add_login("codex", EXTRA_CODEX_DIR, "auth.json")
+        else:
+            if "antigravity:main" in HIDDEN_ACCOUNTS:
+                self.show_account("antigravity:main")
+            self._dialog("info", "Antigravity limits come from the account signed in to the "
+                         "Antigravity app.\n\nTo use another account, sign in with it in "
+                         "Antigravity; AI Limits follows it automatically.")
+
+    def _add_login(self, svc, parent, cred_file):
+        """Sign in to an extra account in its own folder, so the account you use
+        every day in Claude Code / Codex CLI isn't touched."""
         import shutil
         import subprocess
-        if not shutil.which("codex"):
-            from tkinter import messagebox
-            messagebox.showinfo(APP_NAME, "Adding a ChatGPT account needs the Codex CLI.\n\n"
-                                "To install it (with Node.js), run in a terminal:\n"
-                                "npm install -g @openai/codex")
+        if svc == "claude":
+            exe, var = "claude", "CLAUDE_CONFIG_DIR"
+            need = ("Adding a Claude account needs Claude Code.\n\nTo install it (with "
+                    "Node.js), run in a terminal:\nnpm install -g @anthropic-ai/claude-code")
+            msg = ("echo Sign in with the Claude account you want to ADD. & "
+                   "echo When Claude Code asks, choose to sign in with your Claude account. & "
+                   "echo After you are signed in, type /exit to close Claude Code. & "
+                   "echo. & claude & echo. & echo Done. You can close this window. & pause")
+        else:
+            exe, var = "codex", "CODEX_HOME"
+            need = ("Adding a ChatGPT account needs the Codex CLI.\n\nTo install it (with "
+                    "Node.js), run in a terminal:\nnpm install -g @openai/codex")
+            msg = ("echo Sign in with the ChatGPT account you want to ADD. & "
+                   "echo (If the browser opens another account, sign out first or use a "
+                   "private window.) & echo. & "
+                   "codex login -c cli_auth_credentials_store=\"file\" & echo. & "
+                   "echo Done. You can close this window. & pause")
+        if not shutil.which(exe):
+            self._dialog("info", need)
             return
-        os.makedirs(EXTRA_CODEX_DIR, exist_ok=True)
+        os.makedirs(parent, exist_ok=True)
         n = 1
-        while True:
-            d = os.path.join(EXTRA_CODEX_DIR, str(n))
-            if not os.path.exists(os.path.join(d, "auth.json")):
-                break
+        while os.path.exists(os.path.join(parent, str(n), cred_file)):
             n += 1
+        d = os.path.join(parent, str(n))
         os.makedirs(d, exist_ok=True)
-        msg = ("echo Sign in with the ChatGPT account you want to ADD. & "
-               "echo (If the browser opens another account, sign out first or use a private window.) & "
-               "echo. & codex login -c cli_auth_credentials_store=\"file\" & echo. & "
-               "echo Done. You can close this window. & pause")
-        subprocess.Popen(["cmd", "/c", msg], env=dict(os.environ, CODEX_HOME=d),
+        subprocess.Popen(["cmd", "/c", msg], env=dict(os.environ, **{var: d}),
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
-        self._watch_login(d, 0)
+        self._watch_login(d, cred_file, 0)
 
-    def _watch_login(self, d, tries):
-        if os.path.exists(os.path.join(d, "auth.json")):
-            self.refresh(force=True)
-        elif tries < 100:  # wait ~5 minutes
-            self.root.after(3000, lambda: self._watch_login(d, tries + 1))
+    def _watch_login(self, d, cred_file, tries):
+        if os.path.exists(os.path.join(d, cred_file)):
+            self._after_account_change()
+        elif tries < 200:  # wait ~10 minutes
+            self.root.after(3000, lambda: self._watch_login(d, cred_file, tries + 1))
 
-    def _remove_chatgpt(self, home):
-        import shutil
-        shutil.rmtree(home, ignore_errors=True)
-        self.refresh(force=True)
+    def remove_account(self, acct_id):
+        a = next((x for x in list_accounts() if x["id"] == acct_id), None)
+        if not a:
+            return
+        svc = SERVICE_NAMES[a["svc"]]
+        if a["owned"]:
+            if not self._dialog("ask", f"Remove {a['name']} ({svc}) from AI Limits?\n\n"
+                                "Its saved sign-in will be deleted from this PC."):
+                return
+            import shutil
+            shutil.rmtree(a["home"], ignore_errors=True)
+        else:
+            app = {"claude": "Claude Code", "codex": "the Codex CLI",
+                   "antigravity": "Antigravity"}[a["svc"]]
+            if not self._dialog("ask", f"Remove {a['name']} ({svc}) from AI Limits?\n\n"
+                                f"This sign-in belongs to {app}, so it stays signed in there; "
+                                "AI Limits just stops showing it. You can bring it back "
+                                "from Settings › Accounts."):
+                return
+            HIDDEN_ACCOUNTS.add(acct_id)
+        self._after_account_change()
+
+    def show_account(self, acct_id):
+        HIDDEN_ACCOUNTS.discard(acct_id)
+        self._after_account_change()
 
     def _save_state(self):
         self.state.update(collapsed=sorted(self.collapsed))
@@ -1982,8 +2222,11 @@ class App:
 
     def refresh(self, force=False):
         if self.busy:
+            if force:
+                self._pending_force = True      # run again once this pass is done
             return
-        due = [k for k, _ in SERVICES if self._due(k, force)]
+        due = [k for k, _ in SERVICES
+               if self.state["services"].get(k) and self._due(k, force)]
         if not due and self.loaded:
             return
         self.busy = True
@@ -1996,6 +2239,8 @@ class App:
                 continue
             try:
                 data = fn()
+                if not self.state["services"].get(key):    # switched off meanwhile
+                    continue
                 self.cache[key] = {"data": data, "at": time.time()}
                 self.errors.pop(key, None)
             except NotInstalled:            # not on this PC: don't show it
@@ -2023,6 +2268,9 @@ class App:
         if self.flyout_open() and not self.fly_job and self.view == "main":
             self.render_panel()
             self.fly.geometry(self._panel_geometry())
+        if getattr(self, "_pending_force", False):
+            self._pending_force = False
+            self.refresh(force=True)
 
     def run(self):
         self.root.mainloop()
